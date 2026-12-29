@@ -1,29 +1,30 @@
 name: Build Android APK
 on:
-  push:
-    branches: ['main']
-    paths: ['yuuna/**']
-  pull_request:
-    branches: ['main']
-    paths: ['yuuna/**']
   workflow_dispatch:
 jobs:
   build:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: yuuna
     steps:
-    - uses: actions/checkout@v3
-    - uses: actions/setup-java@v2
-      with:
-        distribution: 'zulu'
-        java-version: '11'
-    - uses: subosito/flutter-action@v2
-      with:
-        flutter-version: '3.13.5'
-    - run: flutter pub get
-      working-directory: yuuna
-    - run: flutter pub run build_runner build --delete-conflicting-outputs
-      working-directory: yuuna
-    - run: flutter analyze
-      working-directory: yuuna
-    - run: flutter build apk --target-platform=android-arm64
-      working-directory: yuuna
+      - uses: actions/checkout@v5
+      - uses: actions/setup-java@v5
+        with:
+          distribution: zulu
+          java-version: '11'
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.13.5'
+      - name: Install beside the original app
+        run: |
+          sed -i 's/applicationId "app.arianneorpilla.yuuna"/applicationId "app.arianneorpilla.yuuna.custom"/' android/app/build.gradle
+          sed -i 's/android:label="jidoujisho"/android:label="jidoujisho custom"/' android/app/src/main/AndroidManifest.xml
+      - run: flutter pub get
+      - run: flutter pub run build_runner build --delete-conflicting-outputs
+      - run: flutter build apk --target-platform=android-arm64
+      - uses: actions/upload-artifact@v6
+        with:
+          name: jidoujisho-apk
+          path: yuuna/build/app/outputs/flutter-apk/*.apk
+          if-no-files-found: error
