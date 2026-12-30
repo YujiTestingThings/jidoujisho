@@ -16,10 +16,254 @@ jobs:
       - uses: subosito/flutter-action@v2
         with:
           flutter-version: '3.13.5'
-      - name: Install beside the original app
+      - name: Use my signing key
+        env:
+          SIGNING_KEY: ${{ secrets.SIGNING_KEY }}
         run: |
-          sed -i 's/applicationId "app.arianneorpilla.yuuna"/applicationId "app.arianneorpilla.yuuna.custom"/' android/app/build.gradle
-          sed -i 's/android:label="jidoujisho"/android:label="jidoujisho custom"/' android/app/src/main/AndroidManifest.xml
+          test -n "$SIGNING_KEY" || { echo "SIGNING_KEY secret is missing"; exit 1; }
+          echo "$SIGNING_KEY" | tr -d '[:space:]' | base64 -d > android/app/custom.p12
+      - name: Add my card features
+        run: |
+          cat > lib/src/creator/gemini_card.dart <<'EOF'
+          import 'dart:convert';
+
+          import 'package:fluttertoast/fluttertoast.dart';
+          import 'package:http/http.dart' as http;
+
+          /// Fills Sentence, Sentence Meaning and Sentence Furigana before export.
+          class GeminiCard {
+            static const List<String> _attempts = [
+              'gemini-flash-latest',
+              'gemini-flash-latest',
+              'gemini-3.5-flash-lite',
+            ];
+
+            static const String _prompt = r'''
+          You prepare Japanese Anki sentence cards. The input JSON has "target" (the word being studied) and "sentence" (a subtitle or book line). Reply in JSON.
+          sentence: the input sentence where ONLY the target word is changed. Find it even if it is conjugated, contracted or written in another script. Rewrite it with the spelling of target (kana or katakana becomes the kanji of target, or the reverse), keeping the same conjugation and spoken sound (すげえ with target 凄い becomes 凄え). Wrap the whole conjugated word in <b></b>. Never change any other character. If the word is not there, return the sentence unchanged with no <b>.
+          meaning: a normal, natural English translation of the sentence.
+          furigana: exactly your "sentence" value, including <b></b>, with the hiragana reading in [] right after every kanji or kanji compound, for example 食[た]べる, 気持[きも]ち, 取[と]り出[だ]す. No readings for hiragana, katakana or digits. Do not add spaces.
+          ''';
+
+            static final RegExp _spaces =
+                RegExp(r'(?<![\x21-\x7E]) | (?![\x21-\x7E])');
+            static final RegExp _kanjiRun = RegExp(
+                r'(?<![\p{Script=Han}ヶ])(?<!^)(?<!<b>)[\p{Script=Han}ヶ]+\[',
+                unicode: true);
+            static final RegExp _bold = RegExp(r'<b>.*?</b>');
+
+            /// Removes spaces and line breaks, keeping spaces between English words.
+            static String clean(String text) => text
+                .trim()
+                .replaceAll(RegExp(r'\s+'), ' ')
+                .replaceAll(_spaces, '');
+
+            static String _bare(String text) =>
+                text.replaceAll(RegExp(r'<b>|</b>|\[[^\]]*\]|\s'), '');
+
+            static void _toast(String message) =>
+                Fluttertoast.showToast(msg: message, toastLength: Toast.LENGTH_LONG);
+
+            /// Changes [fields] in place for note types that have the three fields.
+            static Future<void> apply({
+              required String apiKey,
+              required List<String> names,
+              required List<String> fields,
+              required String term,
+              required String sentence,
+            }) async {
+              final int s = names.indexOf('Sentence');
+              final int m = names.indexOf('Sentence Meaning');
+              final int f = names.indexOf('Sentence Furigana');
+              if (s < 0 || m < 0 || f < 0 || fields.length != names.length) {
+                return;
+              }
+
+              final String text = clean(sentence);
+              if (text.isEmpty) {
+                return;
+              }
+              fields[s] = text;
+
+              if (apiKey.isEmpty) {
+                _toast('No Gemini key: saved without meaning or furigana.');
+                return;
+              }
+
+              _toast('Asking Gemini...');
+              String error = '';
+              for (final String model in _attempts) {
+                try {
+                  final List<String> result =
+                      await _ask(apiKey, model, term.trim(), text);
+                  fields[s] = result[0];
+                  fields[m] = result[1];
+                  fields[f] = result[2];
+                  return;
+                } catch (e) {
+                  error = '$e';
+                }
+              }
+              _toast('Gemini failed, card saved without it. $error');
+            }
+
+            static Future<List<String>> _ask(
+                String apiKey, String model, String term, String text) async {
+              final http.Response response = await http
+                  .post(
+                    Uri.parse(
+                        'https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent'),
+                    headers: {
+                      'Content-Type': 'application/json',
+                      'x-goog-api-key': apiKey,
+                    },
+                    body: jsonEncode({
+                      'systemInstruction': {
+                        'parts': [
+                          {'text': _prompt}
+                        ]
+                      },
+                      'contents': [
+                        {
+                          'role': 'user',
+                          'parts': [
+                            {
+                              'text': jsonEncode({'target': term, 'sentence': text})
+                            }
+                          ]
+                        }
+                      ],
+                      'generationConfig': {
+                        'responseMimeType': 'application/json',
+                        'responseSchema': {
+                          'type': 'OBJECT',
+                          'properties': {
+                            'sentence': {'type': 'STRING'},
+                            'meaning': {'type': 'STRING'},
+                            'furigana': {'type': 'STRING'},
+                          },
+                          'required': ['sentence', 'meaning', 'furigana'],
+                        },
+                      },
+                    }),
+                  )
+                  .timeout(const Duration(seconds: 30));
+
+              if (response.statusCode != 200) {
+                throw Exception('HTTP ${response.statusCode}');
+              }
+
+              final dynamic data = jsonDecode(utf8.decode(response.bodyBytes));
+              final List<dynamic> parts =
+                  data['candidates'][0]['content']['parts'] as List<dynamic>;
+              final dynamic reply = jsonDecode(parts
+                  .where((p) => p['thought'] != true)
+                  .map((p) => p['text'] ?? '')
+                  .join());
+
+              final String sentence = clean('${reply['sentence']}');
+              final String meaning = '${reply['meaning']}'.trim();
+              final String furigana = clean('${reply['furigana']}')
+                  .replaceAllMapped(_kanjiRun, (match) => ' ${match[0]}');
+
+              // Only the bolded word may differ from the mined sentence.
+              final String pattern =
+                  sentence.split(_bold).map(RegExp.escape).join('.+?');
+              if (!RegExp('^$pattern\$').hasMatch(text) ||
+                  _bare(furigana) != _bare(sentence) ||
+                  sentence.contains('<b>') != furigana.contains('<b>') ||
+                  meaning.isEmpty) {
+                throw Exception('unexpected reply');
+              }
+              return [sentence, meaning, furigana];
+            }
+          }
+          EOF
+
+          python3 - <<'EOF'
+          def patch(path, old, new):
+              s = open(path, encoding='utf-8').read()
+              assert s.count(old) == 1, (path, old, s.count(old))
+              open(path, 'w', encoding='utf-8').write(s.replace(old, new))
+
+          model = 'lib/src/models/app_model.dart'
+          patch(model, "import 'package:yuuna/utils.dart';\n",
+                "import 'package:yuuna/utils.dart';\nimport 'package:yuuna/src/creator/gemini_card.dart';\n")
+          patch(model, "      exportedAudio: exportedAudio,\n    );\n\n    List<String> tags =",
+                """      exportedAudio: exportedAudio,
+              );
+
+              await GeminiCard.apply(
+                apiKey: geminiApiKey,
+                names: await getFieldList(model),
+                fields: fields,
+                term: creatorFieldValues.textValues[TermField.instance] ?? '',
+                sentence: creatorFieldValues.textValues[SentenceField.instance] ?? '',
+              );
+
+              List<String> tags =""")
+          patch(model, "  /// Get a list of field names for a given [model] name in Anki.",
+                """  /// Gemini API key entered from the home menu.
+            String get geminiApiKey =>
+                _preferences.get('gemini_api_key', defaultValue: '') as String;
+
+            /// Saves the Gemini API key on this device.
+            Future<void> setGeminiApiKey(String key) async =>
+                _preferences.put('gemini_api_key', key.trim());
+
+            /// Get a list of field names for a given [model] name in Anki.""")
+
+          home = 'lib/src/pages/implementations/home_page.dart'
+          patch(home, "      buildPopupItem(\n        label: t.options_github,",
+                """      buildPopupItem(
+                  label: 'Gemini API key',
+                  icon: Icons.vpn_key,
+                  action: showGeminiKeyDialog,
+                ),
+                buildPopupItem(
+                  label: t.options_github,""")
+          patch(home, "  void browseToGithub() async {",
+                """  void showGeminiKeyDialog() {
+              final TextEditingController controller =
+                  TextEditingController(text: appModel.geminiApiKey);
+              showDialog<void>(
+                context: context,
+                builder: (context) => AlertDialog(
+                  title: const Text('Gemini API key'),
+                  content: TextField(controller: controller, obscureText: true),
+                  actions: [
+                    TextButton(
+                      onPressed: () {
+                        appModel.setGeminiApiKey(controller.text);
+                        Navigator.pop(context);
+                      },
+                      child: const Text('Save'),
+                    ),
+                  ],
+                ),
+              );
+            }
+
+            void browseToGithub() async {""")
+
+          gradle = 'android/app/build.gradle'
+          patch(gradle, 'applicationId "app.arianneorpilla.yuuna"', 'applicationId "app.arianneorpilla.yuuna.custom"')
+          patch(gradle, "    buildTypes {\n", """    signingConfigs {
+                  custom {
+                      storeFile file('custom.p12')
+                      storeType 'pkcs12'
+                      storePassword 'android'
+                      keyAlias 'androiddebugkey'
+                      keyPassword 'android'
+                  }
+              }
+
+              buildTypes {
+          """)
+          patch(gradle, 'signingConfig signingConfigs.debug', 'signingConfig signingConfigs.custom')
+          patch('android/app/src/main/AndroidManifest.xml', 'android:label="jidoujisho"', 'android:label="jidoujisho custom"')
+          print('patched')
+          EOF
       - run: flutter pub get
       - run: flutter pub run build_runner build --delete-conflicting-outputs
       - run: flutter build apk --target-platform=android-arm64
