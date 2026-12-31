@@ -1,0 +1,1316 @@
+name: Build Android APK
+on:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: yuuna
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-java@v5
+        with:
+          distribution: zulu
+          java-version: '11'
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.13.5'
+      - name: Use my signing key
+        env:
+          SIGNING_KEY: ${{ secrets.SIGNING_KEY }}
+        run: |
+          test -n "$SIGNING_KEY" || { echo "SIGNING_KEY secret is missing"; exit 1; }
+          echo "$SIGNING_KEY" | tr -d '[:space:]' | base64 -d > android/app/custom.p12
+      - name: Add my card features
+        run: |
+          cat > lib/src/creator/gemini_card.dart <<'EOF'
+          import 'dart:convert';
+
+          import 'package:fluttertoast/fluttertoast.dart';
+          import 'package:http/http.dart' as http;
+
+          /// Fills Sentence, Sentence Meaning and Sentence Furigana before export.
+          class GeminiCard {
+            static const List<String> _attempts = [
+              'gemini-flash-latest',
+              'gemini-flash-latest',
+              'gemini-3.5-flash-lite',
+            ];
+
+            static const String _prompt = r'''
+          You prepare Japanese Anki sentence cards. The input JSON has "target" (the word being studied) and "sentence" (a subtitle or book line). Reply in JSON.
+          sentence: the input sentence where ONLY the target word is changed. Find it even if it is conjugated, contracted or written in another script. Rewrite it with the spelling of target (kana or katakana becomes the kanji of target, or the reverse), keeping the same conjugation and spoken sound (すげえ with target 凄い becomes 凄え). Wrap the whole conjugated word in <b></b>. Never change any other character. If the word is not there, return the sentence unchanged with no <b>.
+          meaning: a normal, natural English translation of the sentence.
+          furigana: exactly your "sentence" value, including <b></b>, with the hiragana reading in [] right after every kanji or kanji compound, for example 食[た]べる, 気持[きも]ち, 取[と]り出[だ]す. No readings for hiragana, katakana or digits. Work out each reading from the whole word and sentence before adding tags: a compound has its own reading (偽札 is にせさつ, so 札 is さつ here). A reading of bolded kanji goes inside the tags: <b>偽[にせ]</b>札[さつ]. Do not add spaces.
+          ''';
+
+            static final RegExp _spaces =
+                RegExp(r'(?<![\x21-\x7E]) | (?![\x21-\x7E])');
+            static final RegExp _kanjiRun = RegExp(
+                r'(?<![\p{Script=Han}ヶ])(?<!^)(?<!<b>)[\p{Script=Han}ヶ]+\[',
+                unicode: true);
+            static final RegExp _bold = RegExp(r'<b>.*?</b>');
+
+            /// Removes spaces and line breaks, keeping spaces between English words.
+            static String clean(String text) => text
+                .trim()
+                .replaceAll(RegExp(r'\s+'), ' ')
+                .replaceAll(_spaces, '');
+
+            static String _bare(String text) =>
+                text.replaceAll(RegExp(r'<b>|</b>|\[[^\]]*\]|\s'), '');
+
+            static void _toast(String message) =>
+                Fluttertoast.showToast(msg: message, toastLength: Toast.LENGTH_LONG);
+
+            static String? _key;
+            static Future<List<String>?>? _pending;
+            static bool _ready = false;
+            static String _error = '';
+
+            static Future<List<String>?> _fetch(
+                String apiKey, String term, String text) async {
+              for (final String model in _attempts) {
+                try {
+                  return await _ask(apiKey, model, term, text);
+                } catch (e) {
+                  _error = '$e';
+                }
+              }
+              return null;
+            }
+
+            /// Starts asking early, and reuses the answer for the same input.
+            static Future<List<String>?> prefetch(
+                String apiKey, String term, String sentence) {
+              final String text = clean(sentence);
+              final String key = '$apiKey\n${term.trim()}\n$text';
+              if (_key != key) {
+                _key = key;
+                _ready = false;
+                _pending = _fetch(apiKey, term.trim(), text).then((result) {
+                  if (_key == key) {
+                    _ready = true;
+                    if (result == null) {
+                      _key = null;
+                    }
+                  }
+                  return result;
+                });
+              }
+              return _pending!;
+            }
+
+            /// Changes [fields] in place for note types that have the three fields.
+            static Future<void> apply({
+              required String apiKey,
+              required List<String> names,
+              required List<String> fields,
+              required String term,
+              required String sentence,
+            }) async {
+              final int s = names.indexOf('Sentence');
+              final int m = names.indexOf('Sentence Meaning');
+              final int f = names.indexOf('Sentence Furigana');
+              if (s < 0 || m < 0 || f < 0 || fields.length != names.length) {
+                return;
+              }
+
+              final String text = clean(sentence);
+              if (text.isEmpty) {
+                return;
+              }
+              fields[s] = text;
+
+              if (apiKey.isEmpty) {
+                _toast('No Gemini key: saved without meaning or furigana.');
+                return;
+              }
+
+              final Future<List<String>?> request = prefetch(apiKey, term, sentence);
+              if (!_ready) {
+                _toast('Waiting for Gemini...');
+              }
+              final List<String>? result = await request;
+              if (result == null) {
+                _toast('Gemini failed, card saved without it. $_error');
+                return;
+              }
+              fields[s] = result[0];
+              fields[m] = result[1];
+              fields[f] = result[2];
+            }
+
+            static Future<List<String>> _ask(
+                String apiKey, String model, String term, String text) async {
+              final http.Response response = await http
+                  .post(
+                    Uri.parse(
+                        'https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent'),
+                    headers: {
+                      'Content-Type': 'application/json',
+                      'x-goog-api-key': apiKey,
+                    },
+                    body: jsonEncode({
+                      'systemInstruction': {
+                        'parts': [
+                          {'text': _prompt}
+                        ]
+                      },
+                      'contents': [
+                        {
+                          'role': 'user',
+                          'parts': [
+                            {
+                              'text': jsonEncode({'target': term, 'sentence': text})
+                            }
+                          ]
+                        }
+                      ],
+                      'generationConfig': {
+                        'responseMimeType': 'application/json',
+                        'responseSchema': {
+                          'type': 'OBJECT',
+                          'properties': {
+                            'sentence': {'type': 'STRING'},
+                            'meaning': {'type': 'STRING'},
+                            'furigana': {'type': 'STRING'},
+                          },
+                          'required': ['sentence', 'meaning', 'furigana'],
+                        },
+                      },
+                    }),
+                  )
+                  .timeout(const Duration(seconds: 30));
+
+              if (response.statusCode != 200) {
+                throw Exception('HTTP ${response.statusCode}');
+              }
+
+              final dynamic data = jsonDecode(utf8.decode(response.bodyBytes));
+              final List<dynamic> parts =
+                  data['candidates'][0]['content']['parts'] as List<dynamic>;
+              final dynamic reply = jsonDecode(parts
+                  .where((p) => p['thought'] != true)
+                  .map((p) => p['text'] ?? '')
+                  .join());
+
+              final String sentence = clean('${reply['sentence']}');
+              final String meaning = '${reply['meaning']}'.trim();
+              final String furigana = clean('${reply['furigana']}')
+                  .replaceAllMapped(RegExp(r'</b>(\[[^\]]*\])'), (m) => '${m[1]}</b>')
+                  .replaceAllMapped(_kanjiRun, (match) => ' ${match[0]}');
+
+              // Only the bolded word may differ from the mined sentence.
+              final String pattern =
+                  sentence.split(_bold).map(RegExp.escape).join('.+?');
+              if (!RegExp('^$pattern\$').hasMatch(text) ||
+                  _bare(furigana) != _bare(sentence) ||
+                  sentence.contains('<b>') != furigana.contains('<b>') ||
+                  meaning.isEmpty) {
+                throw Exception('unexpected reply');
+              }
+              return [sentence, meaning, furigana];
+            }
+          }
+          EOF
+
+          python3 - <<'EOF'
+          def patch(path, old, new):
+              s = open(path, encoding='utf-8').read()
+              assert s.count(old) == 1, (path, old, s.count(old))
+              open(path, 'w', encoding='utf-8').write(s.replace(old, new))
+
+          model = 'lib/src/models/app_model.dart'
+          patch(model, "import 'package:yuuna/utils.dart';\n",
+                "import 'package:yuuna/utils.dart';\nimport 'package:yuuna/src/creator/gemini_card.dart';\n")
+          patch(model, "      exportedAudio: exportedAudio,\n    );\n\n    List<String> tags =",
+                """      exportedAudio: exportedAudio,
+              );
+
+              await GeminiCard.apply(
+                apiKey: geminiApiKey,
+                names: await getFieldList(model),
+                fields: fields,
+                term: creatorFieldValues.textValues[TermField.instance] ?? '',
+                sentence: creatorFieldValues.textValues[SentenceField.instance] ?? '',
+              );
+
+              List<String> tags =""")
+          patch(model, "  /// Get a list of field names for a given [model] name in Anki.",
+                """  /// Gemini API key entered from the home menu.
+            String get geminiApiKey =>
+                _preferences.get('gemini_api_key', defaultValue: '') as String;
+
+            /// Saves the Gemini API key on this device.
+            Future<void> setGeminiApiKey(String key) async =>
+                _preferences.put('gemini_api_key', key.trim());
+
+            /// Get a list of field names for a given [model] name in Anki.""")
+
+          home = 'lib/src/pages/implementations/home_page.dart'
+          patch(home, "      buildPopupItem(\n        label: t.options_github,",
+                """      buildPopupItem(
+                  label: 'Gemini API key',
+                  icon: Icons.vpn_key,
+                  action: showGeminiKeyDialog,
+                ),
+                buildPopupItem(
+                  label: t.options_github,""")
+          patch(home, "  void browseToGithub() async {",
+                """  void showGeminiKeyDialog() {
+              final TextEditingController controller =
+                  TextEditingController(text: appModel.geminiApiKey);
+              showDialog<void>(
+                context: context,
+                builder: (context) => AlertDialog(
+                  title: const Text('Gemini API key'),
+                  content: TextField(controller: controller, obscureText: true),
+                  actions: [
+                    TextButton(
+                      onPressed: () {
+                        appModel.setGeminiApiKey(controller.text);
+                        Navigator.pop(context);
+                      },
+                      child: const Text('Save'),
+                    ),
+                  ],
+                ),
+              );
+            }
+
+            void browseToGithub() async {""")
+
+          gradle = 'android/app/build.gradle'
+          patch(gradle, 'applicationId "app.arianneorpilla.yuuna"', 'applicationId "app.arianneorpilla.yuuna.custom"')
+          patch(gradle, "    buildTypes {\n", """    signingConfigs {
+                  custom {
+                      storeFile file('custom.p12')
+                      storeType 'pkcs12'
+                      storePassword 'android'
+                      keyAlias 'androiddebugkey'
+                      keyPassword 'android'
+                  }
+              }
+
+              buildTypes {
+          """)
+          patch(gradle, 'signingConfig signingConfigs.debug', 'signingConfig signingConfigs.custom')
+          patch('android/app/src/main/AndroidManifest.xml', 'android:label="jidoujisho"', 'android:label="JidouJisho+"')
+          page = 'lib/src/pages/implementations/creator_page.dart'
+          patch(page, "import 'package:expandable/expandable.dart';\n",
+                "import 'dart:async';\n\nimport 'package:expandable/expandable.dart';\nimport 'package:yuuna/src/creator/gemini_card.dart';\n")
+          patch(page, "        ExpandableController(initialExpanded: !isCardEditing);\n",
+                """        ExpandableController(initialExpanded: !isCardEditing);
+
+              if (isCardEditing) {
+                _sentenceText =
+                    creatorModelNoUpdate.getFieldController(SentenceField.instance);
+                _termText = creatorModelNoUpdate.getFieldController(TermField.instance);
+                _sentenceText!.addListener(_scheduleGemini);
+                _termText!.addListener(_scheduleGemini);
+                _scheduleGemini();
+              }
+          """)
+          patch(page, "  void dispose() {\n",
+                """  void dispose() {
+              _geminiTimer?.cancel();
+              _sentenceText?.removeListener(_scheduleGemini);
+              _termText?.removeListener(_scheduleGemini);
+          """)
+          patch(page, "  bool get isCardEditing =>",
+                """  Timer? _geminiTimer;
+            TextEditingController? _sentenceText;
+            TextEditingController? _termText;
+
+            /// Waits for typing to stop, then asks Gemini in the background.
+            void _scheduleGemini() {
+              _geminiTimer?.cancel();
+              _geminiTimer = Timer(const Duration(milliseconds: 1200), () {
+                final String key = appModelNoUpdate.geminiApiKey;
+                final String sentence = _sentenceText!.text;
+                final String term = _termText!.text;
+                if (key.isNotEmpty &&
+                    sentence.trim().isNotEmpty &&
+                    term.trim().isNotEmpty) {
+                  GeminiCard.prefetch(key, term, sentence);
+                }
+              });
+            }
+
+            bool get isCardEditing =>""")
+          print('patched')
+          EOF
+      - name: Add player and audio features
+        run: |
+          cat > lib/src/creator/sentence_clip.dart <<'EOF'
+          import 'dart:io';
+
+          import 'package:flutter_ffmpeg/flutter_ffmpeg.dart';
+          import 'package:path/path.dart' as path;
+          import 'package:yuuna/utils.dart';
+
+          /// The last sentence audio cut from a video, kept so it can be adjusted.
+          class SentenceClip {
+            /// Describes one cut.
+            SentenceClip({
+              required this.input,
+              required this.track,
+              required this.start,
+              required this.end,
+              required this.output,
+            });
+
+            /// The most recent cut.
+            static SentenceClip? last;
+
+            /// Video the audio comes from.
+            final String input;
+
+            /// Audio track of the video.
+            final int track;
+
+            /// Where the cut starts.
+            Duration start;
+
+            /// Where the cut ends.
+            Duration end;
+
+            /// File holding the current cut.
+            String output;
+
+            /// Cuts again with the ends moved by the given milliseconds.
+            Future<File?> move(int startMs, int endMs) async {
+              Duration newStart = start + Duration(milliseconds: startMs);
+              final Duration newEnd = end + Duration(milliseconds: endMs);
+              if (newStart.isNegative) {
+                newStart = Duration.zero;
+              }
+              if (newEnd - newStart < const Duration(milliseconds: 200)) {
+                return null;
+              }
+
+              final String newOutput = path.join(path.dirname(output),
+                  'trim_${DateTime.now().microsecondsSinceEpoch}${path.extension(output)}');
+              final String from = JidoujishoTimeFormat.getFfmpegTimestamp(newStart);
+              final String to = JidoujishoTimeFormat.getFfmpegTimestamp(newEnd);
+              await FlutterFFmpeg().execute(
+                  '-ss $from -to $to -y -i "$input" -map 0:a:$track "$newOutput"');
+
+              final File file = File(newOutput);
+              if (!file.existsSync()) {
+                return null;
+              }
+              start = newStart;
+              end = newEnd;
+              output = newOutput;
+              return file;
+            }
+          }
+          EOF
+
+          python3 - <<'EOF'
+          def patch(path, old, new, count=1):
+              s = open(path, encoding='utf-8').read()
+              assert s.count(old) == count, (path, old, s.count(old))
+              open(path, 'w', encoding='utf-8').write(s.replace(old, new))
+
+          def patch_each(path, old, news):
+              s = open(path, encoding='utf-8').read()
+              parts = s.split(old)
+              assert len(parts) == len(news) + 1, (path, old, len(parts) - 1)
+              out = parts[0]
+              for new, part in zip(news, parts[1:]):
+                  out += new + part
+              open(path, 'w', encoding='utf-8').write(out)
+
+          # ---------- settings ----------
+          model = 'lib/src/models/app_model.dart'
+          patch(model, "  /// Gemini API key entered from the home menu.\n", r'''  /// Screen brightness used while a video is open. 0 means off.
+            double get playerOpenBrightness =>
+                (_preferences.get('player_open_brightness', defaultValue: 0.8) as num)
+                    .toDouble();
+
+            /// Saves the brightness used while a video is open.
+            void setPlayerOpenBrightness(double level) {
+              _preferences.put('player_open_brightness', level);
+            }
+
+            /// The subtitle last chosen for a video.
+            String? getSubtitleChoice(String media) => (_preferences
+                .get('subtitle_choices', defaultValue: {}) as Map)[media] as String?;
+
+            /// Remembers the subtitle chosen for a video.
+            void setSubtitleChoice(String media, String choice) {
+              final Map<dynamic, dynamic> choices = Map<dynamic, dynamic>.from(
+                  _preferences.get('subtitle_choices', defaultValue: {}) as Map);
+              choices[media] = choice;
+              _preferences.put('subtitle_choices', choices);
+            }
+
+            /// Gemini API key entered from the home menu.
+          ''')
+
+          # ---------- video player ----------
+          page = 'lib/src/pages/implementations/player_source_page.dart'
+          patch(page, "  @override\n  void initState() {\n    super.initState();\n    WidgetsBinding.instance.addObserver(this);\n", r'''  static int _openPlayers = 0;
+            static const MethodChannel _brightnessChannel =
+                MethodChannel('jidoujisho_plus/brightness');
+
+            String? _savedSubtitle;
+            final ValueNotifier<int> _seekFlash = ValueNotifier<int>(0);
+
+            void _applyBrightness(double level) {
+              _brightnessChannel.invokeMethod<void>('set', {'level': level});
+            }
+
+            /// Lets the user choose the brightness applied when a video opens.
+            Future<void> showBrightnessDialog() async {
+              double level = appModelNoUpdate.playerOpenBrightness;
+              await showDialog<void>(
+                context: context,
+                builder: (context) => StatefulBuilder(
+                  builder: (context, setDialogState) => AlertDialog(
+                    title: const Text('Brightness when video opens'),
+                    content: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Text(level == 0 ? 'Off' : '${(level * 100).round()}%'),
+                        Slider(
+                          value: level,
+                          divisions: 20,
+                          onChanged: (value) {
+                            setDialogState(() => level = value);
+                            appModelNoUpdate.setPlayerOpenBrightness(value);
+                            _applyBrightness(value);
+                          },
+                        ),
+                      ],
+                    ),
+                    actions: [
+                      TextButton(
+                        onPressed: () => Navigator.pop(context),
+                        child: Text(t.dialog_close),
+                      ),
+                    ],
+                  ),
+                ),
+              );
+            }
+
+            String _subtitleKey(SubtitleItem item) {
+              if (item.type == SubtitleItemType.externalSubtitle) {
+                return 'file|${item.source}';
+              }
+              if (item.type == SubtitleItemType.embeddedSubtitle) {
+                return 'embed|${item.index}';
+              }
+              if (item.type == SubtitleItemType.webSubtitle) {
+                return 'web|${item.metadata}';
+              }
+              return 'none';
+            }
+
+            void _rememberSubtitle(SubtitleItem item) {
+              final String choice = _subtitleKey(item);
+              _savedSubtitle = choice;
+              appModelNoUpdate.setSubtitleChoice(widget.item!.mediaIdentifier, choice);
+            }
+
+            Future<void> _restoreSubtitle() async {
+              final String? saved = _savedSubtitle;
+              if (saved == null) {
+                return;
+              }
+              if (saved == 'none') {
+                _subtitleItem = _emptySubtitleItem;
+                return;
+              }
+
+              SubtitleItem? match = _subtitleItems
+                  .firstWhereOrNull((item) => _subtitleKey(item) == saved);
+              if (match == null && saved.startsWith('file|')) {
+                final File file = File(saved.substring(5));
+                if (file.existsSync()) {
+                  final SubtitleItem loaded = await SubtitleUtils.subtitlesFromFile(
+                    file: file,
+                    type: SubtitleItemType.externalSubtitle,
+                    metadata: path.extension(file.path),
+                  );
+                  loaded.source = file.path;
+                  _subtitleItems.add(loaded);
+                  match = loaded;
+                }
+              }
+              if (match != null) {
+                _subtitleItem = match;
+              } else if (saved.startsWith('embed|')) {
+                // Embedded tracks arrive later, so wait for the remembered one.
+                _subtitleItem = _emptySubtitleItem;
+              }
+            }
+
+            bool _shouldUse(SubtitleItem item) {
+              if (_subtitleKey(item) == _savedSubtitle) {
+                return true;
+              }
+              return _savedSubtitle == null &&
+                  _subtitleItem.type == SubtitleItemType.noneSubtitle;
+            }
+
+            void _showSeekFlash({required bool forward}) {
+              final int count = _seekFlash.value.abs() + 1;
+              _seekFlash.value = forward ? count : -count;
+            }
+
+            /// A short fading label shown on the side that was double tapped.
+            Widget buildSeekFlash({required bool forward}) {
+              return ValueListenableBuilder<int>(
+                valueListenable: _seekFlash,
+                builder: (context, value, _) {
+                  if (value == 0 || value.isNegative == forward) {
+                    return const SizedBox.shrink();
+                  }
+                  final int ms = appModelNoUpdate.doubleTapSeekDuration;
+                  final String seconds =
+                      (ms / 1000).toStringAsFixed(ms % 1000 == 0 ? 0 : 1);
+
+                  return Center(
+                    child: TweenAnimationBuilder<double>(
+                      key: ValueKey<int>(value),
+                      tween: Tween<double>(begin: 0, end: 1),
+                      duration: const Duration(milliseconds: 650),
+                      builder: (context, progress, child) {
+                        final double opacity =
+                            min(1.0, min(progress * 6, (1 - progress) * 2.5));
+                        final double scale = 0.85 +
+                            0.15 *
+                                Curves.easeOut.transform(min(1.0, progress * 2.5));
+                        return Opacity(
+                          opacity: opacity,
+                          child: Transform.scale(scale: scale, child: child),
+                        );
+                      },
+                      child: Container(
+                        padding:
+                            const EdgeInsets.symmetric(horizontal: 20, vertical: 12),
+                        decoration: BoxDecoration(
+                          color: Colors.black54,
+                          borderRadius: BorderRadius.circular(40),
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(
+                              forward ? Icons.fast_forward : Icons.fast_rewind,
+                              color: Colors.white,
+                            ),
+                            const SizedBox(width: 8),
+                            Text(
+                              '${seconds}s',
+                              style: const TextStyle(color: Colors.white, fontSize: 16),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  );
+                },
+              );
+            }
+
+            @override
+            void initState() {
+              super.initState();
+              WidgetsBinding.instance.addObserver(this);
+          ''')
+          patch(page, "    WidgetsBinding.instance.addObserver(this);\n",
+                "    WidgetsBinding.instance.addObserver(this);\n    _openPlayers++;\n    _applyBrightness(appModelNoUpdate.playerOpenBrightness);\n")
+          patch(page, "    WidgetsBinding.instance.removeObserver(this);\n",
+                "    WidgetsBinding.instance.removeObserver(this);\n    _openPlayers--;\n    if (_openPlayers == 0) {\n      _applyBrightness(0);\n    }\n")
+          patch(page, "    if (_subtitleItems.isNotEmpty) {\n      _subtitleItem = _subtitleItems.first;\n    }\n",
+                "    if (_subtitleItems.isNotEmpty) {\n      _subtitleItem = _subtitleItems.first;\n    }\n    _savedSubtitle =\n        appModel.getSubtitleChoice(widget.item!.mediaIdentifier);\n    await _restoreSubtitle();\n")
+          patch(page, "if (_subtitleItem.type == SubtitleItemType.noneSubtitle) {\n          await item.controller.initial();",
+                "if (_shouldUse(item)) {\n          await item.controller.initial();", count=2)
+          patch(page, "    appModel.isProcessingEmbeddedSubtitles = false;\n", r'''    // The remembered track is gone, so use the first one.
+              if (_savedSubtitle != null &&
+                  _savedSubtitle != 'none' &&
+                  _subtitleItem.type == SubtitleItemType.noneSubtitle &&
+                  _subtitleItems.isNotEmpty) {
+                if (!_subtitleItems.first.controller.initialized) {
+                  await _subtitleItems.first.controller.initial();
+                }
+                _subtitleItem = _subtitleItems.first;
+                refreshSubtitleWidget();
+              }
+
+              appModel.isProcessingEmbeddedSubtitles = false;
+          ''')
+          patch(page, "        action: () {\n          _subtitleItem = item;\n",
+                "        action: () {\n          _rememberSubtitle(item);\n          _subtitleItem = item;\n")
+          patch(page, "          _subtitleItem = _emptySubtitleItem;\n          _currentSubtitle.value = null;",
+                "          _rememberSubtitle(_emptySubtitleItem);\n          _subtitleItem = _emptySubtitleItem;\n          _currentSubtitle.value = null;")
+          patch(page, "    _subtitleItems.add(item);\n    _subtitleItem = item;\n    _currentSubtitle.value = null;",
+                "    item.source = filePath;\n    _subtitleItems.add(item);\n    _subtitleItem = item;\n    _rememberSubtitle(item);\n    _currentSubtitle.value = null;")
+          patch(page, "      JidoujishoBottomSheetOption(\n        label: t.player_option_share_subtitle,", r'''      JidoujishoBottomSheetOption(
+                  label: 'Brightness when video opens',
+                  icon: Icons.brightness_6,
+                  action: () async {
+                    await showBrightnessDialog();
+                  },
+                ),
+                JidoujishoBottomSheetOption(
+                  label: t.player_option_share_subtitle,''')
+          tap = "onDoubleTap: () async {\n              cancelHideTimer();\n"
+          patch_each(page, tap, [tap + "              _showSeekFlash(forward: %s);\n" % v for v in ('false', 'true')])
+          box = "const SizedBox.expand(\n              child: ColoredBox(\n                color: Colors.transparent,\n              ),\n            ),"
+          patch_each(page, box, ["SizedBox.expand(\n              child: ColoredBox(\n                color: Colors.transparent,\n                child: buildSeekFlash(forward: %s),\n              ),\n            )," % v for v in ('false', 'true')])
+
+          patch('lib/src/media/sources/player_local_media_source.dart', "        items.add(item);\n",
+                "        item.source = file.path;\n        items.add(item);\n")
+
+          # ---------- sentence audio and card screen errors ----------
+          media = 'lib/src/media/source_types/player_media_source.dart'
+          s = open(media, encoding='utf-8').read()
+          first = s.index('import ')
+          s = s[:first] + "import 'package:yuuna/src/creator/sentence_clip.dart';\n" + s[first:]
+          open(media, 'w', encoding='utf-8').write(s)
+          patch(media, "    if (appModel.isProcessingEmbeddedSubtitles) {\n      Fluttertoast.showToast(msg: t.processing_embedded_subtitles);\n      return [];\n    }\n\n", "")
+          patch(media, "    if (appModel.isProcessingEmbeddedSubtitles) {\n      return null;\n    }\n\n", "")
+          patch(media, "        while (!imageFile.existsSync()) {\n          await Future.delayed(const Duration(milliseconds: 100));\n        }\n",
+                "        for (int i = 0; i < 100 && !imageFile.existsSync(); i++) {\n          await Future.delayed(const Duration(milliseconds: 100));\n        }\n")
+          patch(media, "        imageFiles.add(networkToFileImage);\n",
+                "        if (imageFile.existsSync()) {\n          imageFiles.add(networkToFileImage);\n        }\n")
+          patch(media, "    timeStart = JidoujishoTimeFormat.getFfmpegTimestamp(adjustedStart);\n",
+                "    if (adjustedStart.isNegative) {\n      adjustedStart = Duration.zero;\n    }\n    timeStart = JidoujishoTimeFormat.getFfmpegTimestamp(adjustedStart);\n")
+          patch(media, "    await flutterFFmpeg.execute(command);\n\n    return audioFile;\n", r'''    await flutterFFmpeg.execute(command);
+
+              if (!audioFile.existsSync()) {
+                return null;
+              }
+              SentenceClip.last = SentenceClip(
+                input: inputPath,
+                track: audioIndex,
+                start: adjustedStart,
+                end: adjustedEnd,
+                output: outputPath,
+              );
+
+              return audioFile;
+          ''')
+
+          field = 'lib/src/creator/fields/audio_sentence_field.dart'
+          patch(field, "import 'package:flutter_riverpod/flutter_riverpod.dart';\n",
+                "import 'package:flutter_riverpod/flutter_riverpod.dart';\nimport 'package:fluttertoast/fluttertoast.dart';\nimport 'package:yuuna/src/creator/sentence_clip.dart';\n")
+          patch(field, "    initialiseAudio(file);\n", "    _loading = initialiseAudio(file);\n")
+          patch(field, "  bool _initialised = false;\n", r'''  bool _initialised = false;
+            Future<void>? _loading;
+            bool _trimming = false;
+
+            Future<void> _trim(AppModel appModel, CreatorModel creatorModel,
+                int startMs, int endMs) async {
+              final SentenceClip? clip = SentenceClip.last;
+              if (clip == null || _trimming) {
+                return;
+              }
+              _trimming = true;
+              try {
+                final File? file = await clip.move(startMs, endMs);
+                if (file == null) {
+                  Fluttertoast.showToast(msg: 'Could not adjust the audio.');
+                  return;
+                }
+                setAudioFile(
+                    appModel: appModel, creatorModel: creatorModel, file: file);
+                await _loading;
+                _audioPlayer.play();
+              } finally {
+                _trimming = false;
+              }
+            }
+          ''')
+          patch(field, "  Future<void> initialiseAudio(File file) async {\n    _audioPlayer = AudioPlayer();\n", r'''  Future<void> initialiseAudio(File file) async {
+              final AudioPlayer old = _audioPlayer;
+              _audioPlayer = AudioPlayer();
+              await old.dispose();
+          ''')
+          patch(field, "    if (!_initialised) {\n", "    {\n")
+          patch(field, "    return buildAudioPlayer();\n", r'''    if (exportFile?.path != SentenceClip.last?.output) {
+                return buildAudioPlayer();
+              }
+
+              Widget button(String label, int startMs, int endMs) => Expanded(
+                    child: TextButton(
+                      onPressed: () => _trim(appModel, creatorModel, startMs, endMs),
+                      child: Text(
+                        label,
+                        textAlign: TextAlign.center,
+                        style: const TextStyle(fontSize: 11),
+                      ),
+                    ),
+                  );
+
+              return Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  buildAudioPlayer(),
+                  Row(
+                    children: [
+                      button('Start\n+0.2s', -200, 0),
+                      button('Start\n−0.1s', 100, 0),
+                      button('End\n−0.1s', 0, -100),
+                      button('End\n+0.2s', 0, 200),
+                    ],
+                  ),
+                ],
+              );
+          ''')
+
+          # ---------- screen brightness on Android ----------
+          patch('android/app/src/main/java/app/arianneorpilla/yuuna/MainActivity.java',
+                "        super.configureFlutterEngine(flutterEngine);\n", '''        super.configureFlutterEngine(flutterEngine);
+
+                  new MethodChannel(flutterEngine.getDartExecutor().getBinaryMessenger(), "jidoujisho_plus/brightness")
+                      .setMethodCallHandler(
+                          (call, result) -> {
+                              final Double level = call.argument("level");
+                              android.view.WindowManager.LayoutParams params = getWindow().getAttributes();
+                              params.screenBrightness = level == null || level <= 0 ? -1f : level.floatValue();
+                              getWindow().setAttributes(params);
+                              result.success(null);
+                          });
+          ''')
+          print('patched')
+          EOF
+      - name: Add speed, voice and name fixes
+        run: |
+          python3 - <<'EOF'
+          def patch(path, old, new, count=1):
+              s = open(path, encoding='utf-8').read()
+              assert s.count(old) == count, (path, old, s.count(old))
+              open(path, 'w', encoding='utf-8').write(s.replace(old, new))
+
+          # ---------- speaker names, and filling the card in the background ----------
+          gem = 'lib/src/creator/gemini_card.dart'
+          patch(gem, "  /// Removes spaces and line breaks, keeping spaces between English words.\n", r'''  static final RegExp _speaker = RegExp(
+                r'^[ \t　]*[（(](?:[^（()）\n]|[（(][^（()）\n]*[）)])*[）)][ \t　]*(?=\S|\n[ \t　]*\S)',
+                multiLine: true);
+
+            /// Removes a speaker name in brackets at the start of a line.
+            static String stripSpeaker(String text) => text.replaceAll(_speaker, '');
+
+            /// Cleans the sentence right away, before the translation is ready.
+            static void tidy(List<String> names, List<String> fields, String sentence) {
+              final int s = names.indexOf('Sentence');
+              if (s >= 0 &&
+                  names.contains('Sentence Furigana') &&
+                  fields.length == names.length) {
+                final String text = clean(stripSpeaker(sentence));
+                if (text.isNotEmpty) {
+                  fields[s] = text;
+                }
+              }
+            }
+
+            /// Removes spaces and line breaks, keeping spaces between English words.
+          ''')
+          patch(gem, "    final String text = clean(sentence);\n",
+                "    final String text = clean(stripSpeaker(sentence));\n", count=2)
+          s = open(gem, encoding='utf-8').read()
+          i = s.index('  static Future<void> apply({')
+          j = s.index('  static Future<List<String>> _ask(')
+          body = s[i:j]
+          body = body.replace('static Future<void> apply({', 'static Future<bool> apply({')
+          body = body.replace('return;', 'return false;')
+          body = body.replace("    if (!_ready) {\n      _toast('Waiting for Gemini...');\n    }\n", '')
+          end = '    fields[f] = result[2];\n'
+          assert body.count(end) == 1
+          body = body.replace(end, end + '    return true;\n')
+          s = s[:i] + body + s[j:]
+          s = s.replace('  static bool _ready = false;\n', '')
+          s = s.replace('      _ready = false;\n', '')
+          s = s.replace('          _ready = true;\n', '')
+          open(gem, 'w', encoding='utf-8').write(s)
+
+          # ---------- card saved at once, translation added afterwards ----------
+          model = 'lib/src/models/app_model.dart'
+          a = "    await GeminiCard.apply(\n"
+          s = open(model, encoding='utf-8').read()
+          i = s.index(a)
+          j = s.index("    List<String> tags =", i)
+          s = s[:i] + r'''    final List<String> names = await getFieldList(model);
+              final String term =
+                  creatorFieldValues.textValues[TermField.instance] ?? '';
+              final String sentence =
+                  creatorFieldValues.textValues[SentenceField.instance] ?? '';
+              GeminiCard.tidy(names, fields, sentence);
+
+          ''' + s[j:]
+          open(model, 'w', encoding='utf-8').write(s)
+
+          patch(model, "      await methodChannel.invokeMethod(\n        'addNote',", "      final dynamic noteId = await methodChannel.invokeMethod(\n        'addNote',")
+          patch(model, "      onSuccess.call();\n    } on PlatformException {\n      debugPrint('Failed to add note');", r'''      onSuccess.call();
+
+                if (noteId is int) {
+                  final Future<void> pending = _finishNote(
+                    noteId: noteId,
+                    apiKey: geminiApiKey,
+                    names: names,
+                    fields: fields,
+                    term: term,
+                    sentence: sentence,
+                  );
+                  _pendingNotes.add(pending);
+                  unawaited(pending.whenComplete(() => _pendingNotes.remove(pending)));
+                }
+              } on PlatformException {
+                debugPrint('Failed to add note');''')
+
+          patch(model, "    for (MapEntry<Field, File> entry\n        in creatorFieldValues.audioToExport.entries) {\n", r'''    final Map<Field, File> audioFiles = creatorFieldValues.audioToExport;
+              if (!audioFiles.containsKey(AudioField.instance) &&
+                  mapping.getExportFields().contains(AudioField.instance)) {
+                final File? speech = await _speakWord(
+                  creatorFieldValues.textValues[TermField.instance] ?? '',
+                  creatorFieldValues.textValues[ReadingField.instance] ?? '',
+                );
+                if (speech != null) {
+                  audioFiles[AudioField.instance] = speech;
+                }
+              }
+
+              for (MapEntry<Field, File> entry in audioFiles.entries) {
+          ''')
+
+          patch(model, "  /// Add a file to Anki media. [mimeType] can be 'image' or 'audio'.\n", r'''  final Set<Future<void>> _pendingNotes = {};
+
+            Future<void> _finishNote({
+              required int noteId,
+              required String apiKey,
+              required List<String> names,
+              required List<String> fields,
+              required String term,
+              required String sentence,
+            }) async {
+              try {
+                final bool changed = await GeminiCard.apply(
+                  apiKey: apiKey,
+                  names: names,
+                  fields: fields,
+                  term: term,
+                  sentence: sentence,
+                );
+                if (changed) {
+                  final bool? updated = await methodChannel.invokeMethod<bool>(
+                    'updateNote',
+                    <String, dynamic>{'noteId': noteId, 'fields': fields},
+                  );
+                  Fluttertoast.showToast(
+                    msg: updated == true
+                        ? 'Translation added.'
+                        : 'Could not add the translation to the card.',
+                  );
+                }
+              } catch (e) {
+                Fluttertoast.showToast(msg: 'Could not add the translation. $e');
+              }
+            }
+
+            /// Text to speech for words that have no recording.
+            Future<File?> _speakWord(String term, String reading) async {
+              // Katakana makes the voice say exactly the dictionary reading.
+              final String text = reading.trim().isEmpty
+                  ? term.trim()
+                  : String.fromCharCodes(reading.trim().runes.map(
+                      (c) => c >= 0x3041 && c <= 0x3096 ? c + 0x60 : c));
+              if (text.isEmpty) {
+                return null;
+              }
+
+              try {
+                final Directory directory = await getApplicationSupportDirectory();
+                final File file = File('${directory.path}/tts_word.wav');
+                if (file.existsSync()) {
+                  file.deleteSync();
+                }
+                final bool? spoken =
+                    await const MethodChannel('jidoujisho_plus/tts').invokeMethod<bool>(
+                  'speak',
+                  <String, dynamic>{'text': text, 'path': file.path},
+                );
+                if (spoken == true && file.existsSync() && file.lengthSync() > 0) {
+                  Fluttertoast.showToast(msg: 'No recording: used text to speech.');
+                  return file;
+                }
+              } catch (e) {
+                debugPrint('Text to speech failed: $e');
+              }
+              Fluttertoast.showToast(msg: 'No recording, and no Japanese voice found.');
+              return null;
+            }
+
+            /// Add a file to Anki media. [mimeType] can be 'image' or 'audio'.
+          ''')
+
+          patch(model, "  void shutdown() async {\n", r'''  void shutdown() async {
+              // Give cards still being translated a chance to finish.
+              if (_pendingNotes.isNotEmpty) {
+                await Future.wait(_pendingNotes.toList())
+                    .timeout(const Duration(seconds: 40), onTimeout: () => <void>[]);
+              }
+          ''')
+
+          page = 'lib/src/pages/implementations/creator_page.dart'
+          patch(page, "  Future<void> exportCard() async {\n    await appModel.addNote(\n", r'''  bool _exporting = false;
+
+            Future<void> exportCard() async {
+              if (_exporting) {
+                return;
+              }
+              _exporting = true;
+              try {
+                // Let a word audio search finish, so speech never replaces a recording.
+                for (int i = 0; i < 50 && AudioField.instance.isSearching; i++) {
+                  await Future.delayed(const Duration(milliseconds: 200));
+                }
+                await _addCard();
+              } finally {
+                _exporting = false;
+              }
+            }
+
+            Future<void> _addCard() async {
+              await appModel.addNote(
+          ''')
+
+          player = 'lib/src/pages/implementations/player_source_page.dart'
+          patch(player, "import 'package:yuuna/utils.dart';\n",
+                "import 'package:yuuna/utils.dart';\nimport 'package:yuuna/src/creator/gemini_card.dart';\n")
+          patch(player, "    String sentence = buffer.toString().trim();\n",
+                "    String sentence = GeminiCard.stripSpeaker(buffer.toString()).trim();\n")
+
+          field = 'lib/src/creator/fields/sentence_field.dart'
+          s = open(field, encoding='utf-8').read()
+          i = s.index('import ')
+          s = s[:i] + "import 'package:yuuna/src/creator/gemini_card.dart';\n" + s[i:]
+          open(field, 'w', encoding='utf-8').write(s)
+          patch(field, "return appModel.getCurrentSentence().text.trim();",
+                "return GeminiCard.stripSpeaker(appModel.getCurrentSentence().text).trim();")
+
+          # ---------- Android: update cards and text to speech ----------
+          java = 'android/app/src/main/java/app/arianneorpilla/yuuna/MainActivity.java'
+          patch(java, "private void addNote(", "private Long addNote(")
+          patch(java, "        api.addNote(modelId, deckId,", "        Long noteId = api.addNote(modelId, deckId,")
+          patch(java, '        System.out.println("Deck: " + deckId);\n    }', '        System.out.println("Deck: " + deckId);\n        return noteId;\n    }')
+          patch(java, '                            addNote(model, deck, fields, tags);\n                            result.success("Added note");\n                            break;\n',
+                '''                            result.success(addNote(model, deck, fields, tags));
+                                      break;
+                                  case "updateNote":
+                                      final Number updateId = call.argument("noteId");
+                                      result.success(api.updateNoteFields(updateId.longValue(), fields.toArray(new String[fields.size()])));
+                                      break;
+          ''')
+          patch(java, "    @Override\n    public void configureFlutterEngine", '''    private void speakToFile(final String text, final String path, final MethodChannel.Result result) {
+                  final Handler main = new Handler(Looper.getMainLooper());
+                  final android.speech.tts.TextToSpeech[] engine = new android.speech.tts.TextToSpeech[1];
+                  final boolean[] finished = {false};
+
+                  final class Finish {
+                      void call(final boolean ok) {
+                          main.post(() -> {
+                              if (finished[0]) {
+                                  return;
+                              }
+                              finished[0] = true;
+                              engine[0].shutdown();
+                              result.success(ok);
+                          });
+                      }
+                  }
+                  final Finish finish = new Finish();
+
+                  engine[0] = new android.speech.tts.TextToSpeech(this, status -> {
+                      if (status != android.speech.tts.TextToSpeech.SUCCESS
+                              || engine[0].setLanguage(java.util.Locale.JAPAN) < android.speech.tts.TextToSpeech.LANG_AVAILABLE) {
+                          finish.call(false);
+                          return;
+                      }
+                      engine[0].setOnUtteranceProgressListener(new android.speech.tts.UtteranceProgressListener() {
+                          @Override
+                          public void onStart(String id) {}
+
+                          @Override
+                          public void onDone(String id) {
+                              finish.call(true);
+                          }
+
+                          @Override
+                          public void onError(String id) {
+                              finish.call(false);
+                          }
+                      });
+                      if (engine[0].synthesizeToFile(text, new Bundle(), new File(path), "word")
+                              != android.speech.tts.TextToSpeech.SUCCESS) {
+                          finish.call(false);
+                      }
+                  });
+                  main.postDelayed(() -> finish.call(false), 10000);
+              }
+
+              @Override
+              public void configureFlutterEngine''')
+          patch(java, '        new MethodChannel(flutterEngine.getDartExecutor().getBinaryMessenger(), "jidoujisho_plus/brightness")',
+                '''        new MethodChannel(flutterEngine.getDartExecutor().getBinaryMessenger(), "jidoujisho_plus/tts")
+                      .setMethodCallHandler(
+                          (call, result) -> {
+                              final String text = call.argument("text");
+                              final String path = call.argument("path");
+                              speakToFile(text, path, result);
+                          });
+
+                  new MethodChannel(flutterEngine.getDartExecutor().getBinaryMessenger(), "jidoujisho_plus/brightness")''')
+
+          patch('android/app/src/main/AndroidManifest.xml', '        <package android:name="com.ichi2.anki" />\n',
+                '        <package android:name="com.ichi2.anki" />\n        <intent>\n            <action android:name="android.intent.action.TTS_SERVICE" />\n        </intent>\n')
+          print('patched')
+          EOF
+      - name: Fix bolding and screenshots
+        run: |
+          python3 - <<'EOF'
+          def patch(path, old, new):
+              s = open(path, encoding='utf-8').read()
+              assert s.count(old) == 1, (path, old, s.count(old))
+              open(path, 'w', encoding='utf-8').write(s.replace(old, new))
+
+          def cut(path, start, end, new):
+              s = open(path, encoding='utf-8').read()
+              assert s.count(start) == 1, (path, start, s.count(start))
+              i = s.index(start)
+              j = s.index(end, i)
+              open(path, 'w', encoding='utf-8').write(s[:i] + new + s[j:])
+
+          # ---------- the app places the bold in the furigana itself ----------
+          gem = 'lib/src/creator/gemini_card.dart'
+          cut(gem, "furigana: ", "\n''';", 'furigana: your "sentence" value with no <b></b> or any other tags, with the hiragana reading in [] right after every kanji or kanji compound, for example 食[た]べる, 気持[きも]ち, 取[と]り出[だ]す. Never skip a kanji. No readings for hiragana, katakana or digits. Work out each reading from the whole word and sentence: a compound has its own reading (偽札 is にせさつ, so 札 is さつ here). If the target is only part of a compound, give it its own brackets, like 偽[にせ]札[さつ]. Do not add spaces.')
+          cut(gem, "    final String furigana = clean(", "    // Only the bolded word", r'''    final String reading =
+                  clean('${reply['furigana']}'.replaceAll(RegExp(r'</?b>'), ''));
+              if (strict && _missesReading(reading)) {
+                throw Exception('missing reading');
+              }
+              final String furigana = _boldLike(sentence, reading)
+                  .replaceAllMapped(_kanjiRun, (match) => ' ${match[0]}');
+
+          ''')
+          patch(gem, "for (final String model in _attempts) {", "for (int i = 0; i < _attempts.length; i++) {")
+          patch(gem, "return await _ask(apiKey, model, term, text);",
+                "return await _ask(\n            apiKey, _attempts[i], term, text, i < _attempts.length - 1);")
+          patch(gem, "      String apiKey, String model, String term, String text) async {",
+                "      String apiKey, String model, String term, String text, bool strict) async {")
+          patch(gem, "  static void _toast(", r'''  static final RegExp _unit =
+                RegExp(r'([\p{Script=Han}ヶ]+)\[[^\]]*\]|[\s\S]', unicode: true);
+
+            static bool _missesReading(String furigana) => furigana
+                .replaceAll(RegExp(r'[\p{Script=Han}ヶ]+\[[^\]]*\]', unicode: true), '')
+                .contains(RegExp(r'\p{Script=Han}', unicode: true));
+
+            /// Bolds in [furigana] the same word that is bold in [sentence].
+            static String _boldLike(String sentence, String furigana) {
+              final List<bool> bold = [];
+              bool inside = false;
+              for (final Match match
+                  in RegExp(r'</?b>|[\s\S]', unicode: true).allMatches(sentence)) {
+                final String token = match[0]!;
+                if (token == '<b>' || token == '</b>') {
+                  inside = token == '<b>';
+                } else if (token.trim().isNotEmpty) {
+                  bold.add(inside);
+                }
+              }
+
+              final StringBuffer output = StringBuffer();
+              bool open = false;
+              int position = 0;
+              for (final Match match in _unit.allMatches(furigana)) {
+                final String token = match[0]!;
+                if (token.trim().isEmpty) {
+                  output.write(token);
+                  continue;
+                }
+                final int length = match[1]?.runes.length ?? 1;
+                bool isBold = false;
+                for (int i = position; i < position + length && i < bold.length; i++) {
+                  isBold = isBold || bold[i];
+                }
+                position += length;
+                if (isBold != open) {
+                  output.write(isBold ? '<b>' : '</b>');
+                  open = isBold;
+                }
+                output.write(token);
+              }
+              if (open) {
+                output.write('</b>');
+              }
+              return output.toString();
+            }
+
+            static void _toast(''')
+
+          # ---------- always the screenshot, never stock photos for videos ----------
+          media = 'lib/src/media/source_types/player_media_source.dart'
+          patch(media, "    for (int index = 0; index < subtitles!.length; index++) {\n", r'''    if (subtitles == null || subtitles.isEmpty) {
+                final Duration now = appModel.currentPlayerController!.value.position;
+                subtitles = [Subtitle(start: now, end: now, data: '', index: 0)];
+                useCurrentTime = true;
+              }
+
+              for (int index = 0; index < subtitles.length; index++) {
+          ''')
+          cut(media, "      await flutterFFmpeg.execute(command);\n\n      String output", "    return imageFiles;\n", r'''      await flutterFFmpeg.execute(command);
+
+                bool missing() =>
+                    !imageFile.existsSync() || imageFile.lengthSync() == 0;
+                if (missing()) {
+                  // Try once more, one second earlier.
+                  Duration earlier = currentTime - const Duration(seconds: 1);
+                  if (earlier.isNegative) {
+                    earlier = Duration.zero;
+                  }
+                  final String retry = JidoujishoTimeFormat.getFfmpegTimestamp(earlier);
+                  await flutterFFmpeg.execute(
+                      '-ss $retry -y -i "$inputPath" -frames:v 1 -q:v 2 "$outputPath"');
+                }
+                if (!missing()) {
+                  imageFiles.add(NetworkToFileImage(file: imageFile));
+                }
+              }
+
+          ''')
+
+          cut('lib/src/pages/implementations/creator_page.dart',
+              "          if (field.currentImageSuggestions == null ||", "          continue;\n", "")
+
+          bing = 'lib/src/creator/enhancements/bing_images_search_enhancement.dart'
+          patch(bing, "    ImageExportField imageField = field as ImageExportField;\n", r'''    // While a video is open, the screenshot is the only automatic image.
+              if (cause == EnhancementTriggerCause.auto &&
+                  appModel.isMediaOpen &&
+                  (appModel
+                          .getCurrentMediaItem()
+                          ?.getMediaSource(appModel: appModel)
+                          .overridesAutoImage ??
+                      false)) {
+                return;
+              }
+
+              ImageExportField imageField = field as ImageExportField;
+          ''')
+          s = open(bing, encoding='utf-8').read()
+          i = s.index('import ')
+          open(bing, 'w', encoding='utf-8').write(s[:i] + "import 'package:yuuna/media.dart';\n" + s[i:])
+          print('patched')
+          EOF
+      - name: Fix screenshot and bottom bar
+        run: |
+          python3 - <<'EOF'
+          def patch(path, old, new):
+              s = open(path, encoding='utf-8').read()
+              assert s.count(old) == 1, (path, old, s.count(old))
+              open(path, 'w', encoding='utf-8').write(s.replace(old, new))
+
+          # ---------- screenshot right after opening the app ----------
+          media = 'lib/src/media/source_types/player_media_source.dart'
+          patch(media, "      if (!missing()) {\n        imageFiles.add(", r'''      if (missing() && !inputPath.startsWith('http')) {
+                  // Android's own frame grabber does not depend on FFmpeg.
+                  try {
+                    await const MethodChannel('jidoujisho_plus/frame')
+                        .invokeMethod<bool>('grab', <String, dynamic>{
+                      'video': inputPath,
+                      'output': outputPath,
+                      'millis': currentTime.inMilliseconds,
+                    });
+                  } catch (_) {}
+                }
+                // Reading embedded subtitles can keep FFmpeg busy, so keep trying.
+                for (int i = 0;
+                    i < 10 && missing() && appModel.isProcessingEmbeddedSubtitles;
+                    i++) {
+                  await Future.delayed(const Duration(seconds: 2));
+                  await flutterFFmpeg.execute(command);
+                }
+                if (missing()) {
+                  Fluttertoast.showToast(msg: 'Could not take a screenshot.');
+                }
+                if (!missing()) {
+                  imageFiles.add(''')
+
+          patch('lib/src/pages/implementations/creator_page.dart',
+                "for (int i = 0; i < 50 && AudioField.instance.isSearching; i++) {",
+                """for (int i = 0;
+                    i < 150 &&
+                        (AudioField.instance.isSearching ||
+                            AudioSentenceField.instance.isSearching ||
+                            ImageField.instance.isSearching);
+                    i++) {""")
+
+          java = 'android/app/src/main/java/app/arianneorpilla/yuuna/MainActivity.java'
+          patch(java, '        new MethodChannel(flutterEngine.getDartExecutor().getBinaryMessenger(), "jidoujisho_plus/tts")',
+                '''        new MethodChannel(flutterEngine.getDartExecutor().getBinaryMessenger(), "jidoujisho_plus/frame")
+                      .setMethodCallHandler(
+                          (call, result) -> {
+                              final String video = call.argument("video");
+                              final String output = call.argument("output");
+                              final Number millis = call.argument("millis");
+                              new Thread(() -> {
+                                  boolean saved = false;
+                                  final android.media.MediaMetadataRetriever retriever = new android.media.MediaMetadataRetriever();
+                                  try {
+                                      retriever.setDataSource(video);
+                                      final android.graphics.Bitmap frame = retriever.getFrameAtTime(
+                                              millis.longValue() * 1000, android.media.MediaMetadataRetriever.OPTION_CLOSEST);
+                                      if (frame != null) {
+                                          try (java.io.FileOutputStream stream = new java.io.FileOutputStream(output)) {
+                                              saved = frame.compress(android.graphics.Bitmap.CompressFormat.JPEG, 92, stream);
+                                          }
+                                      }
+                                  } catch (Exception e) {
+                                      e.printStackTrace();
+                                  } finally {
+                                      try {
+                                          retriever.release();
+                                      } catch (Exception ignored) {
+                                      }
+                                  }
+                                  final boolean done = saved;
+                                  new Handler(Looper.getMainLooper()).post(() -> result.success(done));
+                              }).start();
+                          });
+
+                  new MethodChannel(flutterEngine.getDartExecutor().getBinaryMessenger(), "jidoujisho_plus/tts")''')
+
+          # ---------- white bar at the bottom ----------
+          patch(java, "    private void speakToFile(", '''    @Override
+              public void onWindowFocusChanged(boolean hasFocus) {
+                  super.onWindowFocusChanged(hasFocus);
+                  getWindow().setNavigationBarColor(android.graphics.Color.BLACK);
+              }
+
+              private void speakToFile(''')
+
+          drop = 'lib/src/utils/components/jidoujisho_dropdown.dart'
+          patch(drop, "  const JidoujishoDropdown({\n", "  final bool showUnderline;\n\n  const JidoujishoDropdown({\n    this.showUnderline = true,\n")
+          patch(drop, "          underline: DecoratedBox(\n",
+                "          underline: !widget.showUnderline\n              ? const SizedBox.shrink()\n              : DecoratedBox(\n")
+          patch('lib/src/pages/implementations/creator_page.dart', "JidoujishoDropdown<String>(\n",
+                "JidoujishoDropdown<String>(\n          showUnderline: false,\n")
+          print('patched')
+          EOF
+      - run: flutter pub get
+      - run: flutter pub run build_runner build --delete-conflicting-outputs
+      - name: Check code
+        run: flutter analyze --no-fatal-infos --no-fatal-warnings lib
+      - run: flutter build apk --target-platform=android-arm64
+      - uses: actions/upload-artifact@v6
+        with:
+          name: jidoujisho-apk
+          path: yuuna/build/app/outputs/flutter-apk/*.apk
+          if-no-files-found: error
