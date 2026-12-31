@@ -1074,6 +1074,141 @@ jobs:
                 '        <package android:name="com.ichi2.anki" />\n        <intent>\n            <action android:name="android.intent.action.TTS_SERVICE" />\n        </intent>\n')
           print('patched')
           EOF
+      - name: Fix bolding and screenshots
+        run: |
+          python3 - <<'EOF'
+          def patch(path, old, new):
+              s = open(path, encoding='utf-8').read()
+              assert s.count(old) == 1, (path, old, s.count(old))
+              open(path, 'w', encoding='utf-8').write(s.replace(old, new))
+
+          def cut(path, start, end, new):
+              s = open(path, encoding='utf-8').read()
+              assert s.count(start) == 1, (path, start, s.count(start))
+              i = s.index(start)
+              j = s.index(end, i)
+              open(path, 'w', encoding='utf-8').write(s[:i] + new + s[j:])
+
+          # ---------- the app places the bold in the furigana itself ----------
+          gem = 'lib/src/creator/gemini_card.dart'
+          cut(gem, "furigana: ", "\n''';", 'furigana: your "sentence" value with no <b></b> or any other tags, with the hiragana reading in [] right after every kanji or kanji compound, for example 食[た]べる, 気持[きも]ち, 取[と]り出[だ]す. Never skip a kanji. No readings for hiragana, katakana or digits. Work out each reading from the whole word and sentence: a compound has its own reading (偽札 is にせさつ, so 札 is さつ here). If the target is only part of a compound, give it its own brackets, like 偽[にせ]札[さつ]. Do not add spaces.')
+          cut(gem, "    final String furigana = clean(", "    // Only the bolded word", r'''    final String reading =
+                  clean('${reply['furigana']}'.replaceAll(RegExp(r'</?b>'), ''));
+              if (strict && _missesReading(reading)) {
+                throw Exception('missing reading');
+              }
+              final String furigana = _boldLike(sentence, reading)
+                  .replaceAllMapped(_kanjiRun, (match) => ' ${match[0]}');
+
+          ''')
+          patch(gem, "for (final String model in _attempts) {", "for (int i = 0; i < _attempts.length; i++) {")
+          patch(gem, "return await _ask(apiKey, model, term, text);",
+                "return await _ask(\n            apiKey, _attempts[i], term, text, i < _attempts.length - 1);")
+          patch(gem, "      String apiKey, String model, String term, String text) async {",
+                "      String apiKey, String model, String term, String text, bool strict) async {")
+          patch(gem, "  static void _toast(", r'''  static final RegExp _unit =
+                RegExp(r'([\p{Script=Han}ヶ]+)\[[^\]]*\]|[\s\S]', unicode: true);
+
+            static bool _missesReading(String furigana) => furigana
+                .replaceAll(RegExp(r'[\p{Script=Han}ヶ]+\[[^\]]*\]', unicode: true), '')
+                .contains(RegExp(r'\p{Script=Han}', unicode: true));
+
+            /// Bolds in [furigana] the same word that is bold in [sentence].
+            static String _boldLike(String sentence, String furigana) {
+              final List<bool> bold = [];
+              bool inside = false;
+              for (final Match match
+                  in RegExp(r'</?b>|[\s\S]', unicode: true).allMatches(sentence)) {
+                final String token = match[0]!;
+                if (token == '<b>' || token == '</b>') {
+                  inside = token == '<b>';
+                } else if (token.trim().isNotEmpty) {
+                  bold.add(inside);
+                }
+              }
+
+              final StringBuffer output = StringBuffer();
+              bool open = false;
+              int position = 0;
+              for (final Match match in _unit.allMatches(furigana)) {
+                final String token = match[0]!;
+                if (token.trim().isEmpty) {
+                  output.write(token);
+                  continue;
+                }
+                final int length = match[1]?.runes.length ?? 1;
+                bool isBold = false;
+                for (int i = position; i < position + length && i < bold.length; i++) {
+                  isBold = isBold || bold[i];
+                }
+                position += length;
+                if (isBold != open) {
+                  output.write(isBold ? '<b>' : '</b>');
+                  open = isBold;
+                }
+                output.write(token);
+              }
+              if (open) {
+                output.write('</b>');
+              }
+              return output.toString();
+            }
+
+            static void _toast(''')
+
+          # ---------- always the screenshot, never stock photos for videos ----------
+          media = 'lib/src/media/source_types/player_media_source.dart'
+          patch(media, "    for (int index = 0; index < subtitles!.length; index++) {\n", r'''    if (subtitles == null || subtitles.isEmpty) {
+                final Duration now = appModel.currentPlayerController!.value.position;
+                subtitles = [Subtitle(start: now, end: now, data: '', index: 0)];
+                useCurrentTime = true;
+              }
+
+              for (int index = 0; index < subtitles.length; index++) {
+          ''')
+          cut(media, "      await flutterFFmpeg.execute(command);\n\n      String output", "    return imageFiles;\n", r'''      await flutterFFmpeg.execute(command);
+
+                bool missing() =>
+                    !imageFile.existsSync() || imageFile.lengthSync() == 0;
+                if (missing()) {
+                  // Try once more, one second earlier.
+                  Duration earlier = currentTime - const Duration(seconds: 1);
+                  if (earlier.isNegative) {
+                    earlier = Duration.zero;
+                  }
+                  final String retry = JidoujishoTimeFormat.getFfmpegTimestamp(earlier);
+                  await flutterFFmpeg.execute(
+                      '-ss $retry -y -i "$inputPath" -frames:v 1 -q:v 2 "$outputPath"');
+                }
+                if (!missing()) {
+                  imageFiles.add(NetworkToFileImage(file: imageFile));
+                }
+              }
+
+          ''')
+
+          cut('lib/src/pages/implementations/creator_page.dart',
+              "          if (field.currentImageSuggestions == null ||", "          continue;\n", "")
+
+          bing = 'lib/src/creator/enhancements/bing_images_search_enhancement.dart'
+          patch(bing, "    ImageExportField imageField = field as ImageExportField;\n", r'''    // While a video is open, the screenshot is the only automatic image.
+              if (cause == EnhancementTriggerCause.auto &&
+                  appModel.isMediaOpen &&
+                  (appModel
+                          .getCurrentMediaItem()
+                          ?.getMediaSource(appModel: appModel)
+                          .overridesAutoImage ??
+                      false)) {
+                return;
+              }
+
+              ImageExportField imageField = field as ImageExportField;
+          ''')
+          s = open(bing, encoding='utf-8').read()
+          i = s.index('import ')
+          open(bing, 'w', encoding='utf-8').write(s[:i] + "import 'package:yuuna/media.dart';\n" + s[i:])
+          print('patched')
+          EOF
       - run: flutter pub get
       - run: flutter pub run build_runner build --delete-conflicting-outputs
       - name: Check code
